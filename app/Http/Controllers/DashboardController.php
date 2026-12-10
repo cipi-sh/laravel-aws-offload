@@ -7,6 +7,7 @@ use App\Models\Invoice;
 use App\Models\JobRun;
 use App\Models\PdfRender;
 use App\Models\WebhookEvent;
+use App\Support\Backends;
 use App\Support\Runtime;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Cache;
@@ -33,6 +34,7 @@ class DashboardController extends Controller
 
         return view('dashboard', [
             'runtime' => Runtime::describe(),
+            'backends' => Backends::describe(),
             'invoices' => $invoices,
             'links' => $links,
             'exportUrl' => URL::temporarySignedRoute('exports.invoices', now()->addHour(), absolute: false),
@@ -67,10 +69,11 @@ class DashboardController extends Controller
     }
 
     /**
-     * /runtime answers from the server, /pdf/runtime from Lambda.
+     * /runtime answers from the server, /pdf/runtime from Lambda: where the
+     * request ran, and where the state it reaches lives.
      */
     public function runtime(): JsonResponse
     {
-        return response()->json(Runtime::describe());
+        return response()->json(Runtime::describe() + ['state' => Backends::describe()]);
     }
 }

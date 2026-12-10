@@ -1,12 +1,13 @@
 # Offload a Laravel app's heavy routes to AWS Lambda, with Cipi
 
-A demo of **Cipi Serverless in offload mode**: a Laravel 13 app stays on its [Cipi](https://cipi.sh) server on **EC2**, under nginx and PHP-FPM, and only its heaviest routes run on **AWS Lambda** (with [Bref](https://bref.sh)): PDF invoices, CSV exports, long reports and bursts of payment webhooks. No DNS change, no CloudFront. One `git push` deploys the release on the server and on Lambda, and one command sends the routes back.
+A demo of **Cipi Serverless in offload mode**: a Laravel 13 app stays on its [Cipi](https://cipi.sh) server on **EC2**, under nginx and PHP-FPM, and only its heaviest routes run on **AWS Lambda** (with [Bref](https://bref.sh)): PDF invoices, CSV exports, long reports and bursts of payment webhooks. No DNS change, no CloudFront. One `git push` deploys the release on the server and on Lambda, and one command sends the routes back. The app's database, cache, sessions and jobs move off the server to **Amazon RDS**, **ElastiCache for Valkey** and **SQS**, turned on by the same [`cipi.yml`](cipi.yml) as Lambda, SES and S3.
 
 This repository is the app *and* the runbook: from a blank AWS account to the first offloaded route, how to use every part of Cipi Serverless day to day, and how to turn every resource off again when the test is over.
 
 - Guide on cipi.sh: [Offload PDF and export routes of a Laravel app to AWS Lambda](https://cipi.sh/guides/laravel-lambda-offload-routes)
 - Prepared following: [Make a Laravel app ready for AWS Lambda](https://cipi.sh/guides/laravel-app-ready-for-lambda)
-- Docs: [Lambda (serverless)](https://cipi.sh/docs/serverless) · [AWS: SES and S3](https://cipi.sh/docs/aws) · [cipi.yml](https://cipi.sh/docs/yml)
+- The state on AWS: [Move a Laravel app's database, cache and jobs to AWS (RDS, ElastiCache, SQS)](https://cipi.sh/guides/laravel-rds-elasticache-sqs)
+- Docs: [Lambda (serverless)](https://cipi.sh/docs/serverless) · [AWS: SES, S3, RDS, ElastiCache, SQS](https://cipi.sh/docs/aws) · [cipi.yml](https://cipi.sh/docs/yml)
 - Sister demo, **primary mode** (the whole app on Lambda behind CloudFront): [cipi-sh/laravel-aws-lambda](https://github.com/cipi-sh/laravel-aws-lambda)
 
 > [!NOTE]
@@ -21,7 +22,7 @@ This repository is the app *and* the runbook: from a blank AWS account to the fi
 5. [Step by step, from installing Cipi to the first offloaded route](#step-by-step-from-installing-cipi-to-the-first-offloaded-route)
 6. [Using Cipi Serverless day to day](#using-cipi-serverless-day-to-day)
 7. [cipi.yml: what turns on what](#cipiyml-what-turns-on-what)
-8. [RDS, SQS, ElastiCache](#rds-sqs-elasticache)
+8. [Database, cache and queues on AWS](#database-cache-and-queues-on-aws)
 9. [Turn it all off](#turn-it-all-off)
 10. [Costs](#costs)
 11. [Troubleshooting](#troubleshooting)
@@ -37,27 +38,30 @@ visitor ──► nginx on the Cipi server (EC2, billing.example.com, Let's Encr
               └── everything else ──► PHP-FPM, as before                                     │
                                                                                              │ private /26 in
                                                                                              ▼ the server's VPC
-                           EC2: MariaDB · Valkey · queue worker · scheduler  ◄──── on its private address
-                           SES (mail as example.com) · S3 bucket cipi-billing-… (PDFs, exports)
-                           SSM Parameter Store /cipi/billing/* (the .env, encrypted)
+            RDS for MariaDB (cipi-<server>-db) · ElastiCache for Valkey (cipi-<server>-cache)  ◄── TLS, two private /27,
+            SQS default- and webhooks-cipi-billing (+ -dlq) · SES (example.com)                    no public address;
+            S3 cipi-billing-… (PDFs, exports) · SSM Parameter Store /cipi/billing/*                 the server and Lambda
+                                                                                                   reach them alike
+            EC2 · the Cipi server: nginx · PHP-FPM · workers (queue:work sqs) · scheduler
 ```
 
 - **nginx stays the front door.** Each Lambda prefix gets a `location` that hands the request to a small proxy on the server. The proxy turns it into the event Bref reads and invokes the function through the Lambda API, with a key that may only invoke this server's functions. Every header reaches the app (`Authorization` and the app's basic auth included), and the app sees the real host and address.
 - **Lambda gives each request an instance of its own.** A month-end batch of PDFs or a storm of webhooks scales out on Lambda, up to the concurrency you allow, and never fills the server's PHP-FPM pool. Past the cap, the proxy answers `503` with `Retry-After: 1`.
-- **The server keeps the state.** MariaDB, Valkey, the queue worker and the scheduler stay on EC2. The function reaches them on the server's private address.
+- **The state lives on AWS.** `cipi.yml` moves the database to RDS, the cache, the rate limits and the sessions to ElastiCache for Valkey, and the jobs to SQS. The server's PHP-FPM and the functions reach the same instances, over TLS, in the server's VPC. The workers and the scheduler stay on EC2.
 
 ## What the demo app shows
 
 | On the page | Served by | What it proves |
 | --- | --- | --- |
 | The dashboard, `/runtime` and the `X-Cipi-Runtime` header | The server | Everything outside the three prefixes stays on nginx and PHP-FPM |
+| **Where the state lives** card, `/runtime` → `state` | Read from the app's configuration | Which service holds each piece — the server, or RDS, ElastiCache, SQS, S3, SES — before and after `sudo cipi yml apply` (services only, never endpoints) |
 | `/pdf/runtime` | Lambda | The same code, under a Lambda prefix: function, version (alias `live`), instance, **cold start** |
 | **PDF** and **30-page PDF** links | Lambda (`/pdf/`) | Signed URLs made on the server, checked on Lambda with the same `APP_KEY` (Cipi moved it to SSM). Dompdf renders on the function's CPU, writes to S3 and redirects to a signed S3 URL (Lambda answers carry ~6 MB at most). *Last PDFs* shows where, how long, how much memory |
 | `/exports/invoices.csv` | Lambda (`/exports/`) | An export written to the app's bucket, read through a signed link |
 | `/exports/heavy?seconds=40` | Lambda (`/exports/`) | **40 seconds** of CPU: impossible behind API Gateway (28 s), fine in offload mode (timeout 120 s here, 900 s at most) |
-| `demo:webhook-storm` | Lambda (`/webhooks/`) | A burst of signed webhooks: HMAC checked on Lambda (the raw body and every header arrive intact), idempotent per event id, how many instances answered, the `503`s of the concurrency cap |
-| *Processed by the worker*, invoices turning **paid** | The server's queue worker | Jobs dispatched on Lambda run on the server |
-| **Email** form | The server's worker, through SES | The worker attaches the PDF Lambda left in S3 and sends it with the app's own SES identity |
+| `demo:webhook-storm` | Lambda (`/webhooks/`) | A burst of signed webhooks: HMAC checked on Lambda (the raw body and every header arrive intact), idempotent per event id (a unique key on RDS), how many instances answered, the `503`s of the concurrency cap |
+| *Processed by the worker*, invoices turning **paid** | Queued on SQS (`webhooks-cipi-billing`), run by the server's workers | A burst waits on SQS, whatever happens to the server, and is worked off at the workers' pace |
+| **Email** form | Queued on SQS (`default-cipi-billing`), run by the server's worker, through SES | The worker attaches the PDF Lambda left in S3 and sends it with the app's own SES identity |
 | `sudo cipi serverless run billing -- demo:whereami` | The `cipi-billing-artisan` function | Artisan on Lambda, next to `sudo cipi app artisan billing demo:whereami` on the server |
 
 ## Pros and cons of Cipi in offload mode
@@ -77,6 +81,8 @@ visitor ──► nginx on the Cipi server (EC2, billing.example.com, Let's Encr
 | **Least privilege** | The proxy's IAM user may only invoke this server's functions, its key is root's, its socket only nginx can open. The functions run with a role of their own, under your `cipi-app-boundary`. |
 | **Cheap to try** | No API Gateway, no CloudFront, no certificate. Lambda bills per request and per GB-second, often inside its monthly free tier for a demo. With `--nat=instance` the way out costs nothing. |
 | **A step towards primary** | Learn how the app behaves on Lambda with one route and real traffic, then [move the whole app](https://github.com/cipi-sh/laravel-aws-lambda) if you want. |
+| **The state off the server, from the same file** | Three more keys of `cipi.yml` move the database to RDS (daily snapshots kept 7 days, point-in-time recovery, encryption, storage that grows by itself), the cache, rate limits and sessions to ElastiCache for Valkey, and the jobs to SQS, each queue with a dead-letter queue. The Lambda routes reach RDS and ElastiCache directly, not through the server's sockets. |
+| **Webhooks that can't get lost** | A notification accepted on Lambda is a message on SQS: it waits there if the workers are busy, restarting or down, and one whose worker keeps dying ends in the dead-letter queue, not in the void. |
 | **Every interface, no lock-in** | Shell, panel, REST API, PHP SDK, `cipi-cli`, MCP; every change in the audit ledger. `sudo cipi serverless eject billing` writes a plain Bref `serverless.yml`. |
 
 ### Cons and limits
@@ -88,7 +94,10 @@ visitor ──► nginx on the Cipi server (EC2, billing.example.com, Let's Encr
 | **Payload limits** | About 4 MB per request (`413` above) and about 6 MB per answer. Large files go through S3 with signed URLs, as this demo does. No streamed answers. |
 | **The concurrency quota** | New AWS accounts often have 10 concurrent executions in all: you meet `503` sooner than you expect. Ask AWS for more (Service Quotas → Lambda). |
 | **Code changes on those routes** | No writes to the local disk (only `/tmp`, per instance), sessions and cache in a shared store, no dev dependencies at runtime, no Chromium in the function (Browsershot: use Dompdf/mPDF, a Lambda layer that brings Chromium, or keep that route on the server). |
-| **Database connections** | Each instance opens its own: `concurrency` caps them. RDS and RDS Proxy are not available from Cipi yet ([below](#rds-sqs-elasticache)). |
+| **Database connections** | Each Lambda instance opens its own to RDS: `concurrency` caps them, and a `db.t4g.micro` accepts few. There is no RDS Proxy: size the class (`aws.database.class`) or keep `concurrency` low. A webhook storm opens up to `concurrency` connections at once. |
+| **Fixed costs** | RDS and ElastiCache are billed by the hour, used or not, plus storage and backups. A deleted RDS instance leaves a final snapshot and its automated backups, yours to delete. One instance of each, without a standby: no failover. |
+| **A maintenance window, once** | The database is copied with the app in maintenance (`php artisan down`): seconds for a small database, minutes for gigabytes. |
+| **Habits to drop** | `php artisan cache:clear` is refused on the shared ElastiCache instance (other apps' keys live there): forget keys by name. SQS delays jobs 15 minutes at most, and Horizon needs Redis: no Horizon with `aws.queues`. |
 | **EC2 and Laravel only, one zone** | The functions live in a `/26` of the server's VPC and availability zone. Symfony and WordPress stay on the server. |
 | **The way out** | With `--nat=instance` (the default) the functions reach the internet (Stripe, S3, SES) through the server. `--nat=gateway` avoids that and is billed by the hour. |
 | **Three places to look** | CloudWatch (`sudo cipi serverless logs`), the proxy (`journalctl -u cipi-lambda-proxy`), and the server's own logs. |
@@ -104,7 +113,7 @@ visitor ──► nginx on the Cipi server (EC2, billing.example.com, Let's Encr
 | DNS change | None | Yes, at the cutover |
 | Static files | nginx, as before | S3 through CloudFront |
 | App basic auth | Kept: nginx checks it | Not available |
-| If the server is down | Everything fails | Static files still load; pages fail (database) |
+| If the server is down | Everything fails: nginx is the front door | With the state on AWS and `--nat=gateway`, pages keep working |
 | Going back | `sudo cipi serverless disable` | `failback` + DNS |
 | Extra AWS services | None | API Gateway, CloudFront, ACM |
 
@@ -113,6 +122,7 @@ visitor ──► nginx on the Cipi server (EC2, billing.example.com, Let's Encr
 - An **AWS account** where you can create EC2 instances and IAM policies. A throwaway account or an AWS Organizations sandbox is ideal: [Turn it all off](#turn-it-all-off) removes everything.
 - A **region** where Bref publishes its PHP layers (all the main ones do). The functions, SES and the bucket live in the server's region.
 - A **domain** whose DNS you can edit: an `A` record for the app and three `CNAME` records for SES's DKIM.
+- **A budget for a few hours of RDS and ElastiCache.** They are billed by the hour from the moment they exist, used or not; the demo uses the smallest classes (`db.t4g.micro`, `cache.t4g.micro`). Everything else is pay-per-use.
 - On your laptop: an SSH key, `git`, and `jq` + the AWS CLI if you want to run [`scripts/aws-leftovers.sh`](scripts/aws-leftovers.sh).
 - Your own copy of this repository: fork it (or push it to a repository of yours), because the Cipi server deploys from Git.
 - **A `composer.lock`.** This repository doesn't carry one yet: in your copy, run `composer update` once (PHP 8.3 or later), then commit and push `composer.lock`, so the server installs exactly what you tested and `doctor` finds Bref in it. Each CI run also keeps the lock it resolved as the `composer-lock` artifact (Actions → the run → Artifacts).
@@ -155,13 +165,16 @@ sudo cipi php install 8.5          # if it is not installed yet: Bref ships laye
 sudo cipi aws policy
 ```
 
-It prints three JSON documents, with your account and region filled in. In the **IAM console**:
+It prints four JSON documents, with your account and region filled in. In the **IAM console**:
 
-1. **Policies → Create policy → JSON**: the first document, named **`cipi-app-boundary`**. The most any app of this server can ever do.
+1. **Policies → Create policy → JSON**: the first document, named **`cipi-app-boundary`**. The most any app of this server can ever do; its `AppQueues` statement lets an app use queues named `*-cipi-*`, and nothing else on SQS.
 2. **Policies → Create policy → JSON**: the second, named **`cipi-server`**. What Cipi itself may do.
 3. **Policies → Create policy → JSON**: the third, named **`cipi-server-lambda`**. Its statements whose `Sid` starts with `Primary` are for primary mode only (CloudFront, API Gateway, ACM): offload mode doesn't need them, you may leave them out.
-4. **Roles → Create role → AWS service: EC2**: attach `cipi-server` and `cipi-server-lambda`, name the role **`cipi-server`**.
-5. **EC2 → the instance → Actions → Security → Modify IAM role**: choose `cipi-server`.
+4. **Policies → Create policy → JSON**: the fourth, named **`cipi-server-data`**. RDS and ElastiCache instances, their subnets and security group, the apps' cache users and queues, all named `cipi-…`.
+5. **Roles → Create role → AWS service: EC2**: attach `cipi-server`, `cipi-server-lambda` and `cipi-server-data`, name the role **`cipi-server`**.
+6. **EC2 → the instance → Actions → Security → Modify IAM role**: choose `cipi-server`.
+
+Without one of them, Cipi stops before creating anything and says which statement is missing.
 
 Back on the server:
 
@@ -191,31 +204,26 @@ sudo cipi ssl install billing
 sudo cipi app artisan billing demo:seed      # 10 customers, 40 invoices (no Faker: deploys are --no-dev)
 ```
 
-Open `https://billing.example.com`: the dashboard lists the invoices. The PDF links already work, rendered **on the server**: the routes are the same code, and nginx serves them until Lambda takes them.
+Open `https://billing.example.com`: the dashboard lists the invoices. The PDF links already work, rendered **on the server**: the routes are the same code, and nginx serves them until Lambda takes them. The **Where the state lives** card says *server* everywhere, for now.
 
 ### 6. Make the environment Lambda-ready
 
-The code of this repository is ready already ([what changed and where](#repository-layout)). The `.env` is the server's, so set the stores both sides can reach, and the webhook secret:
+The code of this repository is ready already ([what changed and where](#repository-layout)). A few settings of the `.env` are yours to write (`env.required` in `cipi.yml` blocks the plan until they exist):
 
 ```bash
-sudo cipi app env billing --get=REDIS_PORT                  # the app's Valkey; leave REDIS_HOST=127.0.0.1
-sudo cipi app env billing --set=SESSION_DRIVER=redis
-sudo cipi app env billing --set=CACHE_STORE=redis
-sudo cipi app env billing --set=QUEUE_CONNECTION=redis
-sudo cipi app env billing --set=APP_MAINTENANCE_DRIVER=cache
-sudo cipi app env billing --set=APP_MAINTENANCE_STORE=redis
 sudo cipi app env billing --set=WEBHOOK_SECRET=$(openssl rand -hex 32)
+sudo cipi app env billing --set=APP_MAINTENANCE_DRIVER=cache    # artisan down reaches the server and Lambda alike
+sudo cipi app env billing --set=APP_MAINTENANCE_STORE=redis     # ElastiCache, once the cache moves
 sudo cipi app env billing --set=MAIL_FROM_ADDRESS=billing@example.com
-sudo cipi worker restart billing
 ```
 
-Leave `127.0.0.1` in `DB_HOST` and `REDIS_HOST`: on Lambda, Cipi writes the server's private address in its place. Then ask the doctor:
+Leave `DB_*`, `REDIS_*`, `SESSION_DRIVER`, `CACHE_STORE` and `QUEUE_CONNECTION` alone: the apply of the next step writes them for RDS, ElastiCache and SQS, and the mail and file settings for SES and S3. Ask the doctor what the code needs for them:
 
 ```bash
-sudo cipi serverless doctor billing
+sudo cipi aws doctor billing
 ```
 
-Expect a ✓ for Bref, Laravel, the PHP layer, the database, sessions and cache, and the size of `vendor/`. In offload mode a session on `file` would only be a warning (a webhook needs no session); here they're on Valkey anyway. Files on S3 come with the next step.
+It checks for a Redis client for PHP (the `redis` extension, installed with every PHP by Cipi) and `aws/aws-sdk-php`, which this repository requires for SES and SQS alike.
 
 ### 7. Turn on SES, S3 and Lambda with cipi.yml
 
@@ -230,27 +238,38 @@ It lists every change and every blocker: the worker, the scheduler and the healt
 ```text
 AWS SES: send mail as example.com
 AWS S3: attach a bucket
+AWS RDS: copy the database of 'billing' to the server's shared instance — fixed monthly cost; maintenance during the copy
+AWS ElastiCache: cache and sessions of 'billing' on the server's shared instance — everyone signs in again once
+AWS SQS: the jobs of 'billing' on default,webhooks (each with a dead-letter queue)
 Lambda: offload (on), routes /pdf/, /exports/, /webhooks/, 2048 MB, 120 s, concurrency 10
 ```
 
-A blocker names what is missing: AWS not set up on the server, a domain that is not the app's, an `env.required` key such as `WEBHOOK_SECRET` not in the `.env`. Nothing has changed yet. Apply it, and let every deploy apply it from now on:
+A blocker names what is missing: AWS not set up on the server, the `cipi-server-data` policy, a domain that is not the app's, an `env.required` key such as `WEBHOOK_SECRET` not in the `.env`. Nothing has changed yet. Pick a quiet moment — the database copy puts the app in maintenance for a few seconds or minutes — then apply it, and let every deploy apply it from now on:
 
 ```bash
 sudo cipi yml apply billing
 sudo cipi yml auto billing on
 ```
 
-The apply, in this order:
+The first apply takes a while — each instance takes 5 to 15 minutes to create, and the command waits — and runs, in this order:
 
 1. **SES**: creates the identity of `example.com` with Easy DKIM, the app's IAM user `cipi-billing`, and writes `MAIL_MAILER=ses` and the app's key in the `.env`.
 2. **S3**: creates the bucket `cipi-billing-…` (versioning, ACLs off, HTTPS only, all private) and writes `FILESYSTEM_DISK=s3` and `AWS_BUCKET`.
-3. **Lambda**: creates the role `cipi-billing-lambda` and the function `cipi-billing-web`, packages the live release, moves the `.env` to SSM, checks the function on `/up`, publishes a version on `live`, and **only then** adds the three `location` blocks to nginx, checks it with `nginx -t` and reloads it. If anything fails before that, the routes stay on the server.
+3. **RDS**: the first time, the network for the server's data (two private `/27` subnets in two zones, a route table with no way out, a security group that lets in the server and the functions' subnet) and the shared instance `cipi-<server>-db`: MariaDB at the server's major version, encrypted, private, deletion protection on, 7 days of backups. The app keeps running on the server's database meanwhile. Then the database `billing` and its user, **maintenance mode**, dump on the server, restore on RDS, and the `.env` gets the endpoint, the user, the password and `MYSQL_ATTR_SSL_CA` (TLS). The config is cached again, the workers restarted, the app back up. The server's database stays as it was, unused.
+4. **ElastiCache**: the shared instance `cipi-<server>-cache` (Valkey, one node, TLS, encrypted at rest), a user that reaches only `cipi_billing:*`, and `REDIS_URL=tls://…`, `REDIS_PREFIX`, `CACHE_STORE=redis`, `SESSION_DRIVER=redis`. The cache is not copied (it fills itself again).
+5. **SQS**: `default-cipi-billing` and `webhooks-cipi-billing`, each with a dead-letter queue (after 5 receives, kept 14 days); `QUEUE_CONNECTION=sqs` with `SQS_PREFIX`, `SQS_QUEUE=default` and `SQS_SUFFIX`, so `onQueue('webhooks')` reads `webhooks-cipi-billing`. Both workers switch to `queue:work sqs`.
+6. **Lambda**: creates the role `cipi-billing-lambda` (with the app's SES, S3 and queues) and the function `cipi-billing-web`, packages the live release (with the RDS certificate authorities), moves the `.env` to SSM, checks the function on `/up`, publishes a version on `live`, and **only then** adds the three `location` blocks to nginx, checks it with `nginx -t` and reloads it. If anything fails before that, the routes stay on the server.
 
-Deploy once more, so that the server's cached config reads the new `.env` (and the function gets it too):
+Deploy once more, so that the server's cached config reads every new value (and the function gets it too), then check where everything is:
 
 ```bash
 sudo cipi deploy billing
+sudo cipi aws status billing             # mail, files, database, cache, queues — and the jobs waiting
+sudo cipi aws doctor billing             # RDS and ElastiCache answer from the server
+sudo cipi serverless doctor billing      # Bref, the layer, sessions and cache off files, vendor/ size…
 ```
+
+The dashboard's **Where the state lives** card now says RDS, ElastiCache, SQS, S3 and SES.
 
 ### 8. Add the DKIM records
 
@@ -267,7 +286,7 @@ Add them at your DNS (on Cloudflare, DNS only). SES verifies the domain within m
 
 ```bash
 curl -sI https://billing.example.com/runtime     | grep -i x-cipi-runtime   # server; host=…; release=…
-curl -s  https://billing.example.com/pdf/runtime | jq                       # "where": "lambda", "cold_start": true
+curl -s  https://billing.example.com/pdf/runtime | jq                       # "where": "lambda", "cold_start": true, .state: RDS, ElastiCache, SQS…
 curl -s  https://billing.example.com/pdf/runtime | jq .cold_start           # false: the same instance, warm
 ```
 
@@ -294,9 +313,10 @@ sudo cipi app artisan billing demo:webhook-storm --url=https://billing.example.c
 503: the function was at its concurrency (serverless.web.concurrency). Providers retry after Retry-After.
 ```
 
-(Your numbers will differ.) The invoices turn **paid** as the server's worker processes the events. What each side saw:
+(Your numbers will differ.) The 202s are messages on `webhooks-cipi-billing`: the invoices turn **paid** as the server's two workers drain it. What each side saw:
 
 ```bash
+sudo cipi aws status billing                                     # the jobs still waiting on each queue
 sudo cipi serverless logs billing --since=10m                    # the app's log, PHP's errors, duration and memory
 sudo journalctl -u cipi-lambda-proxy --since "10 min ago"         # one line per forwarded request: status, duration
 sudo cipi serverless status billing                              # live version, release, routes, concurrency
@@ -349,7 +369,19 @@ sudo cipi app artisan billing demo:whereami                # the same command, o
 sudo cipi serverless doctor billing --json                 # for scripts
 ```
 
-Migrations don't need Lambda: they run on the server at each deploy, against the same database.
+Migrations don't need Lambda: they run on the server at each deploy, against the same database on RDS.
+
+### The database, the cache, the queues
+
+```bash
+sudo cipi aws status billing             # where each piece is, the jobs waiting on each queue
+sudo cipi aws doctor billing             # RDS and ElastiCache answer, the packages are there
+sudo cipi aws instances                  # the server's RDS and ElastiCache instances, the apps on each
+sudo cipi db backup billing              # dumped from RDS; `cipi db restore` puts it back there
+sudo cipi aws database billing           # the instance, the endpoint, since when
+```
+
+RDS also keeps its own automated backups for 7 days, with point-in-time recovery. Add a queue by adding its name to `aws.queues` and a worker for it to `workers.queues`. A bigger instance: `aws.database.class: db.t4g.small` (for an instance created from now on), or `dedicated: true` for one of the app's own — switching between shared and dedicated blocks the plan until the app's database there is destroyed. The panel shows the same under **App → AWS** and **Server → AWS**.
 
 ### Tune it
 
@@ -359,7 +391,7 @@ serverless:
   web:
     memory: 3008         # more CPU for Dompdf (1769 MB = 1 vCPU), up to 10240
     timeout: 300         # up to 900; nginx waits 15 s more
-    concurrency: 25      # raise it with the account's Lambda quota, and mind MariaDB's max_connections
+    concurrency: 25      # raise it with the account's Lambda quota, and with RDS's max_connections
   offload:
     routes: [/pdf/, /exports/, /webhooks/]
 ```
@@ -396,29 +428,37 @@ A `serverless.yml` for plain Bref, with the same function, memory, timeout, subn
 | --- | --- | --- |
 | `aws.mail.domain: example.com` | An SES identity (Easy DKIM), the app's IAM user, `MAIL_MAILER=ses` | `sudo cipi aws mail billing on --domain=example.com` |
 | `aws.storage: true` | A private bucket of the app's own, `FILESYSTEM_DISK=s3` | `sudo cipi aws storage billing on` |
+| `aws.database: true` | The database copied to the server's shared RDS instance, `DB_*` over TLS | `sudo cipi aws database billing on` |
+| `aws.cache.sessions: true` | Cache, rate limits and sessions on the server's shared ElastiCache instance, `REDIS_URL=tls://…` | `sudo cipi aws cache billing on --sessions` |
+| `aws.queues: [default, webhooks]` | Two queues of the app's own with their dead-letter queues, `QUEUE_CONNECTION=sqs`, the workers on `queue:work sqs` | `sudo cipi aws queues billing on --names=default,webhooks` |
 | `serverless.mode: offload` + `offload.routes` | Role, functions, SSM parameters, the nginx `location` blocks | `sudo cipi serverless enable billing --mode=offload --routes=/pdf/,/exports/,/webhooks/` |
 | `serverless.web.*` | Memory, timeout, concurrency | `--memory`, `--timeout`, `--concurrency` |
 | `workers.queues`, `schedule`, `health` | The worker, the cron, the health check of each deploy (and of each release on Lambda) | `sudo cipi worker`, `sudo cipi health set` |
 | `env.required` | Nothing: the plan blocks while a key is missing from the `.env` | — |
 
 - **Without an `aws:` or `serverless:` key, the file changes nothing.** With one, the file decides: what it leaves out under `aws:` is turned off (detached, never deleted), and `serverless: false` turns Lambda off.
+- **A database is moved only by you**, with `sudo cipi yml apply billing`: the apply after a deploy blocks on it, and on any instance not there yet. A database left out of the file while the app uses RDS blocks the plan too, instead of going back silently: `sudo cipi aws database billing off --yes` is yours to run.
 - Check the file before you push, with the very parser the server runs: [`scripts/validate-cipi-yml.sh`](scripts/validate-cipi-yml.sh) (CI runs it on every pull request). `sudo cipi yml plan billing` adds what only the server knows: AWS set up, the app's domains, prefixes already used by a proxy or a redirect.
 
-## RDS, SQS, ElastiCache
+## Database, cache and queues on AWS
 
-`cipi.yml` turns on **SES** (`aws.mail`), **S3** (`aws.storage`) and **Lambda** (`serverless`). The names `aws.database` (RDS), `aws.cache` (ElastiCache) and `aws.queues` (SQS) are reserved for the next phases of [RFC 0001](https://github.com/cipi-sh/cipi/blob/master/rfcs/0001-aws-resources-and-lambda.md), and the validator refuses them today:
+`aws.database`, `aws.cache` and `aws.queues` move the app's state off the server, where the server's PHP-FPM and the Lambda routes reach it alike. What changes, and what to know:
 
-```text
-✗ aws.database: not available yet — this Cipi wires aws.mail (SES) and aws.storage (S3)
+- **The database** is the server's engine and major version on RDS (MariaDB here), in the server's VPC, never public. Every connection uses TLS: Laravel's `config/database.php` already reads `MYSQL_ATTR_SSL_CA`, which Cipi points at the RDS certificate authorities, on the server and in the Lambda package alike. Migrations still run on the server at each deploy. **Connections are the limit to watch**: each Lambda instance opens one, and there is no RDS Proxy, so keep `concurrency` under what the class allows, with room for PHP-FPM and the workers.
+- **The cache, the rate limits and the sessions** are on ElastiCache for Valkey, one node, cluster mode off. On the shared instance the app's user reaches only its keys (`cipi_billing:…`, through `REDIS_PREFIX`) and cannot run `FLUSHALL`, `FLUSHDB`, `KEYS` or `CONFIG`: **`php artisan cache:clear` is refused**. Forget keys by name, or use `dedicated: true`.
+- **The jobs** wait on SQS: `default-cipi-billing` and `webhooks-cipi-billing`, with a 15-minute visibility timeout and a dead-letter queue after 5 receives. Laravel still records failed jobs in `failed_jobs`. A job dispatched on Lambda reaches SQS with the function's role, which Cipi grants the app's queues and no others. **SQS delays jobs 15 minutes at most**, and **Horizon** (Redis only) cannot run with `aws.queues`.
+- **Lambda still doesn't run the queue**: `serverless.queues` is refused as not available yet. The server's workers run the jobs.
+- **Backups**: `sudo cipi db backup billing` and the backup profiles dump the database from RDS, and a restore puts it back there.
+
+### Going back
+
+```bash
+sudo cipi aws queues billing off              # jobs back on the database connection (let the queues empty first)
+sudo cipi aws cache billing off               # back to Valkey on the server
+sudo cipi aws database billing off --yes      # back to the server's database, as it was when it moved
 ```
 
-So this demo keeps the state on the server, which is how Cipi Serverless is designed to start: the function reaches MariaDB and Valkey on the server's private address, through forwarding sockets, and the jobs it dispatches land in Valkey, where the server's worker runs them. What it means in practice:
-
-- **Database connections** are the limit to watch: keep `concurrency` under what MariaDB allows (`max_connections`, 151 by default), with room for PHP-FPM and the workers. A webhook storm opens up to `concurrency` connections at once.
-- **Queues**: `QUEUE_CONNECTION=redis`, two workers from `workers.queues`. Horizon works too.
-- **Cache and sessions**: the app's Valkey ([isolated per app](https://cipi.sh/guides/laravel-valkey-cache-sessions) if you like: `sudo cipi valkey isolate billing`).
-
-When those keys land, the RFC's schema adds them next to what is here (with SQS, `serverless.queues` would also let Lambda run the queue workers). Until then, an RDS instance you create yourself in the server's VPC works as any external database: point `DB_*` at it with `sudo cipi app env`, and allow the functions' security group (`cipi-lambda-…`) in its security group. Cipi then neither creates, migrates nor deletes it: it is yours to turn off.
+Turning off never deletes. What the app wrote on RDS since the move stays there: to keep it, `sudo cipi db backup billing` before `off`, then `sudo cipi db restore billing <the backup>` after.
 
 ## Turn it all off
 
@@ -434,14 +474,35 @@ Sends the routes back to nginx first, then deletes the functions `cipi-billing-w
 
 The `cipi.yml` way: `serverless: false`, commit, deploy (with auto-apply on).
 
-### 2. SES and S3 detached, then deleted 💲
+### 2. Database, cache and queues: back on the server, then deleted 💲
+
+```bash
+sudo cipi aws queues billing off                     # the workers back on the database connection
+sudo cipi aws cache billing off                      # back to Valkey on the server
+sudo cipi aws database billing off --yes             # back to the server's database (what was written on RDS stays there)
+```
+
+Then delete them, from the server's shell only:
+
+```bash
+sudo cipi aws queues billing destroy --confirm=billing     # the queues and their dead-letter queues
+sudo cipi aws cache billing destroy --confirm=billing      # the app's cache user
+sudo cipi aws database billing destroy --confirm=billing   # a last dump to /var/backups/cipi-aws, then the database and its user
+sudo cipi aws instances                                    # the server's instances, now used by no app
+sudo cipi aws instances destroy cipi-<server>-db --confirm=cipi-<server>-db
+sudo cipi aws instances destroy cipi-<server>-cache --confirm=cipi-<server>-cache
+```
+
+`instances destroy` turns RDS's deletion protection off and deletes the instance **with a final snapshot**, and RDS keeps the instance's automated backups for their retention: both are billed storage. Delete them in **RDS → Snapshots** and **RDS → Automated backups → Retained** once you are sure.
+
+### 3. SES and S3 detached, then deleted 💲
 
 ```bash
 sudo cipi aws mail billing off                   # the app's earlier mail settings come back
 sudo cipi aws storage billing off                # back to the server's disk
 ```
 
-The `cipi.yml` way: an empty `aws:` key (every service it leaves out is turned off):
+The `cipi.yml` way, once the database is back on the server (`off --yes` above): an empty `aws:` key turns off every service it leaves out — mail, files, cache, queues:
 
 ```yaml
 aws:
@@ -458,7 +519,7 @@ sudo cipi aws mail billing destroy --confirm=billing
 
 The app's IAM user `cipi-billing` is deleted with the last resource it had.
 
-### 3. Lambda off the server 💲
+### 4. Lambda off the server 💲
 
 ```bash
 sudo cipi serverless uninstall
@@ -466,28 +527,31 @@ sudo cipi serverless uninstall
 
 Removes what `setup` made: the proxy, the forwarding sockets, the firewall rules, the bucket `cipi-lambda-…`, the invoke-only user, the NAT (instance route or gateway), the security groups and the subnet. Lambda keeps the network interfaces of deleted functions for up to about 20 minutes: if a step stops there, `uninstall` says so. Run it again later.
 
-### 4. AWS off the server
+### 5. AWS off the server
 
 ```bash
-sudo cipi aws uninstall                          # the metadata guard and the server's AWS settings
+sudo cipi aws uninstall                          # the metadata guard, the network of RDS and ElastiCache, the server's AWS settings
 ```
 
-### 5. The AWS console 💲
+Refused while an app still has anything on AWS, or an instance is left: it says what.
 
-1. **EC2 → the instance → Actions → Security → Modify IAM role**: none. Then **IAM → Roles**: delete `cipi-server`. **IAM → Policies**: delete `cipi-server-lambda`, `cipi-server`, `cipi-app-boundary`.
+### 6. The AWS console 💲
+
+1. **EC2 → the instance → Actions → Security → Modify IAM role**: none. Then **IAM → Roles**: delete `cipi-server`. **IAM → Policies**: delete `cipi-server-data`, `cipi-server-lambda`, `cipi-server`, `cipi-app-boundary`.
 2. **EC2 → Instances**: terminate the instance (its root EBS volume goes with it, unless you changed *Delete on termination*).
 3. **EC2 → Elastic IPs**: release the address. **An Elastic IP left unattached is billed by the hour.**
 4. **EC2 → Snapshots / Volumes**: delete any you made.
-5. **SES**: delete the email address identities you verified by hand for the sandbox.
-6. **Your DNS**: delete the DKIM `CNAME` records and the app's records.
+5. **RDS → Snapshots** and **RDS → Automated backups → Retained**: delete the final snapshot and the backups of `cipi-<server>-db`.
+6. **SES**: delete the email address identities you verified by hand for the sandbox.
+7. **Your DNS**: delete the DKIM `CNAME` records and the app's records.
 
-### 6. Check that nothing is left
+### 7. Check that nothing is left
 
 ```bash
 ./scripts/aws-leftovers.sh eu-south-1
 ```
 
-Read-only. It lists, in the server's region (and in `us-east-1`, for primary mode's CloudFront and certificates), what Cipi's `aws` and `serverless` commands create: instances with the `cipi-server` role, unattached Elastic IPs and volumes, NAT gateways, subnets, security groups, Lambda's network interfaces, functions, log groups, SSM parameters, `cipi-*` buckets, SES identities, IAM users, roles and policies. It exits with 0 when nothing is left. Check **Billing → Bills** the next day too.
+Read-only. It lists, in the server's region (and in `us-east-1`, for primary mode's CloudFront and certificates), what Cipi's `aws` and `serverless` commands create: instances with the `cipi-server` role, unattached Elastic IPs and volumes, NAT gateways, subnets, security groups, Lambda's network interfaces, functions, log groups, SSM parameters, RDS instances, their snapshots and retained backups, ElastiCache instances, users and snapshots, SQS queues, `cipi-*` buckets, SES identities, IAM users, roles and policies. It exits with 0 when nothing is left. Check **Billing → Bills** the next day too.
 
 ## Costs
 
@@ -496,11 +560,13 @@ AWS bills your account directly; Cipi charges nothing.
 | Kind | What | While the demo is idle |
 | --- | --- | --- |
 | Fixed | The EC2 instance, its EBS disk, the Elastic IP (also when unattached) | Billed |
+| Fixed | The RDS instance (`db.t4g.micro`) with its storage and backups, the ElastiCache node (`cache.t4g.micro`): by the hour, used or not. One of each serves every app of the server | Billed |
+| Fixed, after the teardown | RDS's final snapshot and retained automated backups, until you delete them | Billed |
 | Fixed, if chosen | A NAT gateway (`--nat=gateway`): hourly and per GB | Billed |
-| Per use | Lambda (requests, GB-seconds), S3, SES, CloudWatch Logs (kept 14 days) | A few cents, often inside the free tier |
+| Per use | Lambda (requests, GB-seconds), S3, SES, SQS (the workers' polling too, a little), CloudWatch Logs (kept 14 days), traffic between the two zones of RDS and ElastiCache | A few cents, often inside the free tier |
 | Free | SSM standard parameters | — |
 
-No API Gateway, CloudFront or certificate: offload mode doesn't create them.
+No API Gateway, CloudFront or certificate: offload mode doesn't create them. See [RDS pricing](https://aws.amazon.com/rds/pricing/) and [ElastiCache pricing](https://aws.amazon.com/elasticache/pricing/) for your region.
 
 ## Troubleshooting
 
@@ -508,6 +574,13 @@ No API Gateway, CloudFront or certificate: offload mode doesn't create them.
 | --- | --- |
 | `yml plan` blocks: AWS is not set up | `sudo cipi aws install`, after attaching the role (step 3) |
 | `yml plan` blocks on `WEBHOOK_SECRET` | `env.required`: set it (step 6) |
+| `AccessDenied` while creating the RDS or ElastiCache instance | The `cipi-server-data` policy is not attached to the role (step 3) |
+| `the boundary does not allow … AppQueues` | Update `cipi-app-boundary` with the first document `sudo cipi aws policy` prints now |
+| The auto-apply after a deploy blocks on `aws.database` or `aws.cache` | On purpose: moving a database and creating an instance wait for `sudo cipi yml apply billing`, run by you |
+| The copy is refused: RDS already holds tables | The app was on RDS before: `sudo cipi aws database billing on --replace` copies over them, `--no-copy` uses them |
+| `SQLSTATE[HY000] [2002]` or a timeout after the move | `sudo cipi aws doctor billing`; on Lambda, `sudo cipi serverless env sync billing`. A security group changed by hand? |
+| `NOPERM`, or `cache:clear` fails | The shared ElastiCache instance refuses commands that touch other apps' keys: forget keys by name, or `dedicated: true` |
+| Webhooks answered `202` but invoices stay open | The jobs wait on `webhooks-cipi-billing`: `sudo cipi aws status billing`, then `sudo cipi worker restart billing` |
 | `enable` says Bref is missing, or has no layer for the app's PHP | The release must have `bref/bref` 3 in `composer.lock`: deploy this repository again. `app.php` must be 8.2–8.5 |
 | A Lambda route answers `502` | `sudo cipi serverless logs billing --since=15m`: the function failed. Often a class from a dev dependency, or a write outside `/tmp`. `sudo journalctl -u cipi-lambda-proxy` says what the proxy saw |
 | A Lambda route answers `503` | The function is at its concurrency: raise `concurrency`, or the account's quota |
@@ -515,9 +588,10 @@ No API Gateway, CloudFront or certificate: offload mode doesn't create them.
 | A PDF link answers `403` | The link expired (1 hour), or the function has another `APP_KEY`: `sudo cipi serverless env sync billing` |
 | `/webhooks/payments` answers `401` | The sender and the app don't share `WEBHOOK_SECRET`, or the function didn't read the new one yet: `sudo cipi serverless env sync billing` |
 | "The PDF could not be written to the 'local' disk" | On Lambda the disk must be S3: `aws.storage` in `cipi.yml`, then `sudo cipi deploy billing` |
-| The Email job stays `queued` | The worker: `sudo cipi worker restart billing`, and `QUEUE_CONNECTION=redis`. `failed` with *Email address is not verified*: the SES sandbox |
-| The function cannot reach the database | `sudo cipi serverless status` lists the open ports. After changing `DB_*` or `REDIS_*`: `sudo cipi serverless env sync billing` |
-| A call to S3 or SES times out on Lambda | With `--nat=instance` the server must be up: `sudo cipi serverless setup` puts the route back |
+| The Email job stays `queued` | The worker: `sudo cipi aws status billing` shows the jobs waiting on SQS; `sudo cipi worker restart billing`. `failed` with *Email address is not verified*: the SES sandbox |
+| A job is processed twice | It ran longer than SQS's 15-minute visibility timeout: split it |
+| The function cannot reach the database or the cache | `sudo cipi aws doctor billing`, then `sudo cipi serverless env sync billing` after any change to `DB_*` or `REDIS_*` |
+| A call to S3, SES or SQS times out on Lambda | With `--nat=instance` the server must be up: `sudo cipi serverless setup` puts the route back |
 | `uninstall` stops at the subnet or a security group | Lambda still holds network interfaces of deleted functions: run it again in about 20 minutes |
 
 More in the [docs' troubleshooting](https://cipi.sh/docs/serverless#troubleshooting) and the [guide's](https://cipi.sh/guides/laravel-lambda-offload-routes#troubleshooting).
@@ -528,7 +602,7 @@ More in the [docs' troubleshooting](https://cipi.sh/docs/serverless#troubleshoot
 composer run setup              # composer install, .env, key, SQLite, migrations, npm build
 php artisan demo:seed
 php artisan serve
-php artisan queue:work          # the webhook and mail jobs (MAIL_MAILER=log writes mail to storage/logs)
+php artisan queue:work --queue=webhooks,default    # the webhook and mail jobs (MAIL_MAILER=log writes mail to storage/logs)
 ```
 
 Locally every route runs in the same PHP: it is the code path the server runs before `enable`. To try the webhooks, set `WEBHOOK_SECRET` in `.env`, then `php artisan demo:webhook-storm --url=http://127.0.0.1:8000/webhooks/payments --count=20 --concurrency=1` (`artisan serve` answers one request at a time). The tests: `php artisan test`.
@@ -539,15 +613,16 @@ What makes these routes Lambda-ready, file by file ([the checklist](https://cipi
 
 | File | What it does for Lambda |
 | --- | --- |
-| [`composer.json`](composer.json) | `bref/bref` 3, `bref/laravel-bridge`, `bref/secrets-loader`; `aws/aws-sdk-php` (SES), `league/flysystem-aws-s3-v3` (S3), `barryvdh/laravel-dompdf` (PDFs in PHP: no Chromium needed) |
-| [`cipi.yml`](cipi.yml) | Workers, scheduler, health check, SES, S3, Lambda in offload mode for `/pdf/`, `/exports/`, `/webhooks/` |
+| [`composer.json`](composer.json) | `bref/bref` 3, `bref/laravel-bridge`, `bref/secrets-loader`; `aws/aws-sdk-php` (SES and SQS), `league/flysystem-aws-s3-v3` (S3), `barryvdh/laravel-dompdf` (PDFs in PHP: no Chromium needed). Nothing else for RDS and ElastiCache: TLS comes from `MYSQL_ATTR_SSL_CA` and `REDIS_URL` |
+| [`cipi.yml`](cipi.yml) | Workers for two queues, scheduler, health check, SES, S3, RDS, ElastiCache (with sessions), SQS, Lambda in offload mode for `/pdf/`, `/exports/`, `/webhooks/` |
 | [`routes/web.php`](routes/web.php) | Which routes sit under the Lambda prefixes, and which stay on the server |
 | [`app/Support/InvoicePdf.php`](app/Support/InvoicePdf.php), [`app/Http/Controllers/PdfController.php`](app/Http/Controllers/PdfController.php) | Render on the function, write to S3, redirect to a signed S3 URL (answers over ~6 MB can't come back from Lambda) |
 | [`app/Http/Controllers/ExportController.php`](app/Http/Controllers/ExportController.php) | A CSV export to S3, and a 40-second report beyond API Gateway's 28 s |
-| [`app/Http/Controllers/WebhookController.php`](app/Http/Controllers/WebhookController.php), [`app/Jobs/ProcessPaymentEvent.php`](app/Jobs/ProcessPaymentEvent.php) | HMAC on the raw body, idempotent per event, the work queued for the server |
+| [`app/Http/Controllers/WebhookController.php`](app/Http/Controllers/WebhookController.php), [`app/Jobs/ProcessPaymentEvent.php`](app/Jobs/ProcessPaymentEvent.php) | HMAC on the raw body, idempotent per event, the work queued on `webhooks` (SQS) for the server's workers |
 | [`app/Console/Commands/WebhookStorm.php`](app/Console/Commands/WebhookStorm.php) | A burst of signed webhooks, with the instances, cold starts and `503`s it met |
 | [`app/Jobs/EmailInvoice.php`](app/Jobs/EmailInvoice.php), [`app/Mail/InvoiceMail.php`](app/Mail/InvoiceMail.php) | The worker attaches the PDF from S3 and sends it through SES |
 | [`app/Support/Runtime.php`](app/Support/Runtime.php), [`app/Http/Middleware/AddRuntimeHeader.php`](app/Http/Middleware/AddRuntimeHeader.php) | Where a request runs: Lambda's variables, `/tmp` per instance, the `X-Cipi-Runtime` header |
+| [`app/Support/Backends.php`](app/Support/Backends.php) | Where the state lives, read from the configuration Cipi writes: RDS, ElastiCache, SQS, S3, SES or the server |
 | [`app/Console/Commands/SeedDemo.php`](app/Console/Commands/SeedDemo.php) | Demo data without Faker, which deploys don't install |
 | [`scripts/validate-cipi-yml.sh`](scripts/validate-cipi-yml.sh) | `cipi.yml` checked with Cipi's own parser |
 | [`scripts/aws-leftovers.sh`](scripts/aws-leftovers.sh) | What is still on the AWS account after the teardown (read-only) |

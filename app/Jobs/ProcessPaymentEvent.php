@@ -9,8 +9,10 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 
 /**
- * Dispatched by /webhooks/payments on Lambda, run by the queue worker Cipi
- * keeps on the server (workers.queues in cipi.yml).
+ * Dispatched by /webhooks/payments on Lambda onto the "webhooks" queue —
+ * on SQS, webhooks-cipi-billing, once aws.queues has it — and run by the
+ * workers Cipi keeps on the server for that queue (workers.queues in
+ * cipi.yml). A burst waits on SQS, whatever happens to the server.
  */
 class ProcessPaymentEvent implements ShouldQueue
 {
@@ -18,7 +20,10 @@ class ProcessPaymentEvent implements ShouldQueue
 
     public int $tries = 3;
 
-    public function __construct(public int $eventId) {}
+    public function __construct(public int $eventId)
+    {
+        $this->onQueue('webhooks');
+    }
 
     public function handle(): void
     {

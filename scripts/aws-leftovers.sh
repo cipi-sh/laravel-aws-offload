@@ -6,15 +6,17 @@
 #   ./scripts/aws-leftovers.sh eu-south-1        # the region of your Cipi server
 #
 # Run it from your laptop with credentials allowed to read EC2, Lambda,
-# API Gateway, CloudFront, ACM, S3, SES, IAM, SSM, CloudWatch Logs and the
-# Resource Groups Tagging API (an admin profile: AWS_PROFILE=… works).
+# API Gateway, CloudFront, ACM, S3, SES, RDS, ElastiCache, SQS, IAM, SSM,
+# CloudWatch Logs and the Resource Groups Tagging API (an admin profile:
+# AWS_PROFILE=… works).
 # It needs the AWS CLI v2 and jq. Exit code: 0 when nothing is left, 1 when
 # something is, 2 when it cannot run.
 #
 # What Cipi creates is named cipi-* (functions, roles, users, buckets, APIs,
-# security groups, CloudFront functions), lives under /cipi/ (IAM paths, SSM
-# parameters) or is tagged cipi:server=<instance id> (subnet, NAT gateway,
-# Elastic IP, distribution, certificate, log groups).
+# security groups, CloudFront functions, RDS and ElastiCache instances and
+# their snapshots), *-cipi-* (SQS queues), lives under /cipi/ (IAM paths,
+# SSM parameters) or is tagged cipi:server=<instance id> (subnets, NAT
+# gateway, Elastic IP, distribution, certificate, log groups).
 
 set -uo pipefail
 
@@ -83,7 +85,7 @@ report "NAT gateways made by Cipi (--nat=gateway)" yes \
         --filter Name=tag-key,Values=cipi:server Name=state,Values=pending,available \
         | jq -r '.NatGateways[]? | "\(.NatGatewayId)  \(.State)  subnet \(.SubnetId)"')"
 
-report "Subnets made by Cipi (the functions' private /26)" no \
+report "Subnets made by Cipi (the functions' /26, the databases' two /27)" no \
     "$(q "$REGION" ec2 describe-subnets --filters Name=tag-key,Values=cipi:server \
         | jq -r '.Subnets[]? | "\(.SubnetId)  \(.CidrBlock)  \(.AvailabilityZone)"')"
 
@@ -126,7 +128,49 @@ report "ACM certificates in us-east-1 tagged by Cipi (primary mode)" no \
         --resource-type-filters acm:certificate \
         | jq -r '.ResourceTagMappingList[]?.ResourceARN')"
 
-# ── sudo cipi aws ────────────────────────────────────────────────────────
+# ── sudo cipi aws database|cache|queues ──────────────────────────────────
+report "RDS instances (cipi-<server>-db, -pg, or an app's own)" yes \
+    "$(q "$REGION" rds describe-db-instances \
+        | jq -r '.DBInstances[]? | select(.DBInstanceIdentifier | startswith("cipi-")) |
+                 "\(.DBInstanceIdentifier)  \(.Engine) \(.EngineVersion)  \(.DBInstanceClass)  \(.DBInstanceStatus)  deletion protection=\(.DeletionProtection)"')"
+
+report "RDS snapshots (the final snapshot of a deleted instance is yours to delete)" yes \
+    "$(q "$REGION" rds describe-db-snapshots --snapshot-type manual \
+        | jq -r '.DBSnapshots[]? | select(.DBSnapshotIdentifier | startswith("cipi-")) |
+                 "\(.DBSnapshotIdentifier)  \(.AllocatedStorage) GB  \(.SnapshotCreateTime)"')"
+
+report "RDS automated backups kept after the instance was deleted" yes \
+    "$(q "$REGION" rds describe-db-instance-automated-backups \
+        | jq -r '.DBInstanceAutomatedBackups[]? | select((.DBInstanceIdentifier | startswith("cipi-")) and .Status == "retained") |
+                 "\(.DBInstanceIdentifier)  \(.DbiResourceId)  retained"')"
+
+report "RDS subnet groups made by Cipi" no \
+    "$(q "$REGION" rds describe-db-subnet-groups \
+        | jq -r '.DBSubnetGroups[]? | select(.DBSubnetGroupName | startswith("cipi-")) | .DBSubnetGroupName')"
+
+report "ElastiCache instances (cipi-<server>-cache, or an app's own)" yes \
+    "$(q "$REGION" elasticache describe-replication-groups \
+        | jq -r '.ReplicationGroups[]? | select(.ReplicationGroupId | startswith("cipi-")) |
+                 "\(.ReplicationGroupId)  \(.CacheNodeType // "")  \(.Status)"')"
+
+report "ElastiCache snapshots" yes \
+    "$(q "$REGION" elasticache describe-snapshots \
+        | jq -r '.Snapshots[]? | select((.SnapshotName // "") | startswith("cipi-")) | .SnapshotName')"
+
+report "ElastiCache users and user groups made by Cipi" no \
+    "$( { q "$REGION" elasticache describe-users | jq -r '.Users[]? | select(.UserId | startswith("cipi")) | "user        \(.UserId)"'
+          q "$REGION" elasticache describe-user-groups | jq -r '.UserGroups[]? | select(.UserGroupId | startswith("cipi")) | "user group  \(.UserGroupId)"'
+        } | sed '/^$/d')"
+
+report "ElastiCache subnet groups made by Cipi" no \
+    "$(q "$REGION" elasticache describe-cache-subnet-groups \
+        | jq -r '.CacheSubnetGroups[]? | select(.CacheSubnetGroupName | startswith("cipi-")) | .CacheSubnetGroupName')"
+
+report "SQS queues of the apps (<queue>-cipi-<app> and their -dlq)" no \
+    "$(q "$REGION" sqs list-queues \
+        | jq -r '.QueueUrls[]? | split("/") | last | select(test("-cipi-"))')"
+
+# ── sudo cipi aws mail|storage ───────────────────────────────────────────
 report "S3 buckets named cipi-* (cipi-<app>-…: an app's files; cipi-lambda-…: packages and assets)" yes \
     "$(q "$REGION" s3api list-buckets \
         | jq -r '.Buckets[]? | select(.Name | startswith("cipi-")) | .Name')"
@@ -141,7 +185,7 @@ report "IAM users under /cipi/ (one per app, plus the proxy's invoke-only user)"
 report "IAM roles under /cipi/ (cipi-<app>-lambda)" no \
     "$(q "$REGION" iam list-roles --path-prefix /cipi/ | jq -r '.Roles[]? | .RoleName')"
 
-report "The server's IAM role and its policies (deleted by hand in the IAM console, last)" no \
+report "The server's IAM role and its policies — cipi-server, -lambda, -data, cipi-app-boundary (deleted by hand, last)" no \
     "$( { q "$REGION" iam list-roles | jq -r '.Roles[]? | select(.RoleName == "cipi-server") | "role    \(.RoleName)"'
           q "$REGION" iam list-policies --scope Local | jq -r '.Policies[]? | select(.PolicyName | startswith("cipi-")) | "policy  \(.PolicyName)"'
         } | sed '/^$/d')"
@@ -150,7 +194,7 @@ report "The server's IAM role and its policies (deleted by hand in the IAM conso
 report "Other resources tagged cipi:server in ${REGION}" no \
     "$(q "$REGION" resourcegroupstaggingapi get-resources --tag-filters Key=cipi:server \
         | jq -r '.ResourceTagMappingList[]?.ResourceARN' \
-        | grep -Ev ':subnet/|:natgateway/|:elastic-ip/|:security-group/|:function:|:log-group:|/apis/|:s3:::' || true)"
+        | grep -Ev ':subnet/|:natgateway/|:elastic-ip/|:security-group/|:function:|:log-group:|/apis/|:s3:::|:rds:|:elasticache:|:sqs:' || true)"
 
 echo
 if [[ -s "$FAILED" ]]; then

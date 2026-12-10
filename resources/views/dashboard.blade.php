@@ -5,9 +5,8 @@
     $ready = [
         'Sessions' => in_array($stores['Sessions'], ['database', 'redis', 'cookie'], true),
         'Cache' => in_array($stores['Cache'], ['database', 'redis'], true),
-        'Queue' => in_array($stores['Queue'], ['database', 'redis'], true),
+        'Queue' => in_array($stores['Queue'], ['database', 'redis', 'sqs'], true),
         'Files' => $stores['Files'] === 's3',
-        'Mail' => $stores['Mail'] === 'ses',
         'Database' => $stores['Database'] !== 'sqlite',
     ];
 @endphp
@@ -20,7 +19,7 @@
             This page comes from the Cipi server, under nginx and PHP-FPM. <code class="rounded bg-stone-100 px-1">/pdf/</code>,
             <code class="rounded bg-stone-100 px-1">/exports/</code> and <code class="rounded bg-stone-100 px-1">/webhooks/</code>
             go from nginx to AWS Lambda: each request gets a function instance of its own, the server's PHP-FPM pool never fills up.
-            Same release, same database, deployed once.
+            Same release, deployed once; the database, the cache and the jobs on RDS, ElastiCache and SQS, which both sides reach.
         </p>
     </header>
 
@@ -78,16 +77,33 @@
         </div>
 
         <div class="rounded-xl bg-white p-5 ring-1 ring-stone-200">
-            <h2 class="font-semibold">Ready for Lambda?</h2>
-            <p class="mt-1 text-sm text-stone-500">As the server sees it. <code>sudo cipi serverless doctor billing</code> checks the release.</p>
-            <ul class="mt-4 space-y-1 text-sm">
-                @foreach ($stores as $name => $driver)
-                    <li class="flex justify-between gap-4">
-                        <span>{{ $ready[$name] ? '✓' : '✗' }} {{ $name }}</span>
-                        <span @class(['font-mono', 'text-emerald-700' => $ready[$name], 'text-rose-700' => ! $ready[$name]])>{{ $driver }}</span>
+            <h2 class="font-semibold">Where the state lives</h2>
+            <p class="mt-1 text-sm text-stone-500">
+                <code>aws.database</code>, <code>aws.cache</code> and <code>aws.queues</code> in cipi.yml move it to RDS, ElastiCache and SQS.
+                The server and the Lambda routes reach the same.
+            </p>
+            <ul class="mt-4 space-y-2 text-sm">
+                @foreach ($backends as $name => $backend)
+                    <li class="flex items-start justify-between gap-3">
+                        <span class="text-stone-500">{{ ucfirst($name) }}</span>
+                        <span class="text-right">
+                            <span @class([
+                                'rounded px-1.5 py-0.5 text-xs font-medium',
+                                'bg-amber-100 text-amber-900' => $backend['on_aws'],
+                                'bg-sky-100 text-sky-900' => ! $backend['on_aws'],
+                            ])>{{ $backend['on_aws'] ? 'AWS' : 'server' }}</span>
+                            {{ $backend['service'] }}
+                            @if ($backend['detail'] && $name === 'queue' && $backend['on_aws'])
+                                <span class="block font-mono text-xs text-stone-500">default{{ config('queue.connections.sqs.suffix') }} · webhooks{{ config('queue.connections.sqs.suffix') }}</span>
+                            @endif
+                        </span>
                     </li>
                 @endforeach
             </ul>
+            @php($notReady = collect($ready)->reject()->keys())
+            @if ($notReady->isNotEmpty())
+                <p class="mt-3 text-xs text-rose-700">Not ready for Lambda yet: {{ $notReady->implode(', ') }}. <code>sudo cipi serverless doctor billing</code></p>
+            @endif
         </div>
     </section>
 
@@ -180,7 +196,7 @@
 
     <section class="mt-6 grid gap-6 lg:grid-cols-2">
         <div class="rounded-xl bg-white p-5 ring-1 ring-stone-200">
-            <h2 class="font-semibold">Webhooks: received on Lambda, processed on the server</h2>
+            <h2 class="font-semibold">Webhooks: received on Lambda, queued on {{ $backends['queue']['service'] }}, processed on the server</h2>
             <p class="mt-1 text-sm text-stone-500">
                 Fire a burst: <code>sudo cipi app artisan billing demo:webhook-storm --count=200 --concurrency=50</code>
             </p>

@@ -15,6 +15,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Validate cipi.yml with the parser the Cipi server runs
+        env:
+          # aws.database, aws.cache and aws.queues are read by the validator of
+          # cipi-sh/cipi's feature/aws-data branch: set it back to latest once
+          # that branch is released.
+          CIPI_REF: feature/aws-data
         run: ./scripts/validate-cipi-yml.sh billing cipi.yml
 
   tests:
