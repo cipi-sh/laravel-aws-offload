@@ -115,6 +115,7 @@ visitor ──► nginx on the Cipi server (EC2, billing.example.com, Let's Encr
 - A **domain** whose DNS you can edit: an `A` record for the app and three `CNAME` records for SES's DKIM.
 - On your laptop: an SSH key, `git`, and `jq` + the AWS CLI if you want to run [`scripts/aws-leftovers.sh`](scripts/aws-leftovers.sh).
 - Your own copy of this repository: fork it (or push it to a repository of yours), because the Cipi server deploys from Git.
+- **A `composer.lock`.** This repository doesn't carry one yet: in your copy, run `composer update` once (PHP 8.3 or later), then commit and push `composer.lock`, so the server installs exactly what you tested and `doctor` finds Bref in it. Each CI run also keeps the lock it resolved as the `composer-lock` artifact (Actions → the run → Artifacts).
 
 ## Step by step, from installing Cipi to the first offloaded route
 
