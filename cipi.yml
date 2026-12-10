@@ -1,0 +1,70 @@
+# cipi.yml — how the Cipi server runs this app, versioned with the code.
+#
+# Cipi reads it from the live release. Nothing changes until you plan and
+# apply it on the server:
+#
+#   sudo cipi yml plan billing        # what would change, and what blocks
+#   sudo cipi yml apply billing       # all of it, or nothing
+#   sudo cipi yml auto billing on     # then: applied after every deploy
+#
+# Before the first deploy, replace billing.example.com and example.com with
+# your own names. See README.md, step 7.
+
+version: 1
+
+app:
+  php: "8.5"                       # a PHP that Bref ships a Lambda layer for
+
+workers:
+  queues:
+    - queue: default               # ProcessPaymentEvent and EmailInvoice run here, on the server
+      processes: 2
+      tries: 3
+      timeout: 60                  # below the redis queue's retry_after (90 s)
+
+schedule: true                     # the demo:heartbeat closure, on the server's cron
+
+health:
+  url: "https://billing.example.com/up"   # after each deploy; also the check of each release on Lambda
+  expect: 200
+  rollback_on_unhealthy: true
+
+deploy:
+  branch: main
+  keep_releases: 5
+  node_build: "npm ci && npm run build"
+
+env:
+  required:                        # names only, never values: the plan blocks until they exist
+    - SESSION_DRIVER
+    - CACHE_STORE
+    - QUEUE_CONNECTION
+    - WEBHOOK_SECRET
+
+# ── AWS: SES and S3 for this app (sudo cipi aws) ──────────────────────────
+# Invoices mailed through Amazon SES as example.com (DKIM records to add:
+# sudo cipi aws mail billing), PDFs and exports on an S3 bucket of the
+# app's own. Nothing is public: the app hands out signed URLs. Removing a
+# key detaches it; nothing is ever deleted from here.
+aws:
+  mail:
+    domain: example.com
+  storage: true
+
+# ── Lambda: only the heavy prefixes (sudo cipi serverless) ────────────────
+# nginx sends these prefixes to the function; everything else stays on
+# PHP-FPM. No DNS change, no CloudFront.
+serverless:
+  mode: offload
+  runtime: bref
+  web:
+    memory: 2048                   # MB; Dompdf likes memory, and CPU grows with it (1769 MB = 1 vCPU)
+    timeout: 120                   # seconds, up to 900; nginx waits 15 more
+    concurrency: 10                # at once; past it the proxy answers 503 + Retry-After
+  offload:
+    routes: [/pdf/, /exports/, /webhooks/]
+
+# RDS, ElastiCache and SQS (aws.database, aws.cache, aws.queues) are not
+# available from cipi.yml yet: the plan refuses them. In this setup the
+# server keeps the state — MariaDB, Valkey, the queue — and Lambda reaches
+# it on the server's private address. See README.md, "RDS, SQS, ElastiCache".
