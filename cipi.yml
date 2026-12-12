@@ -1,0 +1,76 @@
+# cipi.yml — how the Cipi server runs this app, versioned with the code.
+#
+# Cipi reads it from the live release. Nothing changes until you plan and
+# apply it on the server:
+#
+#   sudo cipi yml plan billing        # what would change, and what blocks
+#   sudo cipi yml apply billing       # all of it, or nothing
+#   sudo cipi yml auto billing on     # then: applied after every deploy
+#
+# Before the first deploy, replace billing.example.com and example.com with
+# your own names. See README.md, step 7.
+
+version: 1
+
+app:
+  php: "8.5"                       # a PHP that Bref ships a Lambda layer for
+
+workers:
+  queues:                          # on the server; queue:work sqs once aws.queues has the queue
+    - queue: webhooks              # ProcessPaymentEvent: the bursts /webhooks/ receives on Lambda
+      processes: 2
+      tries: 3
+      timeout: 60                  # well below SQS's visibility timeout (15 min)
+    - queue: default               # EmailInvoice
+      processes: 1
+      tries: 3
+      timeout: 60
+
+schedule: true                     # the demo:heartbeat closure, on the server's cron
+
+health:
+  url: "https://billing.example.com/up"   # after each deploy; also the check of each release on Lambda
+  expect: 200
+  rollback_on_unhealthy: true
+
+deploy:
+  branch: main
+  keep_releases: 5
+  node_build: "npm ci && npm run build"
+
+env:
+  required:                        # names only, never values: the plan blocks until they exist
+    - WEBHOOK_SECRET
+    - APP_MAINTENANCE_DRIVER       # cache: `artisan down` reaches the server and Lambda alike
+    - MAIL_FROM_ADDRESS
+
+# ── AWS: the app's services and its state (sudo cipi aws) ─────────────────
+# Removing a key turns it off (detached, never deleted: deleting is the
+# server's shell). Instances are shared by the apps of the server, as
+# MariaDB and Valkey are; RDS and ElastiCache are billed by the hour.
+aws:
+  mail:
+    domain: example.com            # SES; DKIM records: sudo cipi aws mail billing
+  storage: true                    # S3, private: PDFs and exports, served by signed URLs
+  database: true                   # RDS (db.t4g.micro, shared): the database is copied with
+                                   #   the app in maintenance, by an apply you run yourself
+  cache:
+    sessions: true                 # ElastiCache for Valkey: cache, rate limits, sessions
+  queues: [default, webhooks]      # SQS: default-cipi-billing, webhooks-cipi-billing (+ dead-letter)
+
+# ── Lambda: only the heavy prefixes (sudo cipi serverless) ────────────────
+# nginx sends these prefixes to the function; everything else stays on
+# PHP-FPM. No DNS change, no CloudFront.
+serverless:
+  mode: offload
+  runtime: bref
+  web:
+    memory: 2048                   # MB; Dompdf likes memory, and CPU grows with it (1769 MB = 1 vCPU)
+    timeout: 120                   # seconds, up to 900; nginx waits 15 more
+    concurrency: 10                # at once; past it the proxy answers 503 + Retry-After
+  offload:
+    routes: [/pdf/, /exports/, /webhooks/]
+
+# The functions reach RDS and ElastiCache directly, in the server's VPC,
+# and SQS with the role Cipi gives them. The server keeps the workers and
+# the scheduler. See README.md, "Database, cache and queues on AWS".

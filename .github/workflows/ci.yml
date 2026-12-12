@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cipi-yml:
+    name: cipi.yml (Cipi's own validator)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate cipi.yml with the parser the Cipi server runs
+        env:
+          # aws.database, aws.cache and aws.queues are read by the validator of
+          # cipi-sh/cipi's feature/aws-data branch: set it back to latest once
+          # that branch is released.
+          CIPI_REF: feature/aws-data
+        run: ./scripts/validate-cipi-yml.sh billing cipi.yml
+
+  tests:
+    name: Tests (PHP ${{ matrix.php }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        php: ['8.5']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mbstring, pdo_sqlite, intl
+          coverage: none
+
+      - name: Install dependencies
+        id: deps
+        run: |
+          if [ -f composer.lock ]; then
+            composer install --no-interaction --prefer-dist --no-progress
+          else
+            composer update --no-interaction --prefer-dist --no-progress
+            echo "locked=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The repository may not carry a composer.lock yet: the one resolved
+      # here is kept as an artifact, to commit (Cipi's doctor reads it).
+      - name: Keep the composer.lock resolved here
+        if: steps.deps.outputs.locked == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: composer-lock
+          path: composer.lock
+
+      - name: Prepare the app
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+
+      - name: Run the tests
+        run: php artisan test
+
+  assets:
+    name: Front-end build (what Cipi runs as node_build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci && npm run build
